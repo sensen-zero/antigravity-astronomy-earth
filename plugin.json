@@ -1,0 +1,19 @@
+{
+  "name": "astronomy-earth",
+  "displayName": "Astronomy Earth",
+  "version": "4.4.0",
+  "description": "Apple Astronomy-inspired Dark & Light UI theme for Antigravity featuring a real-time native 2K 3D WebGL Earth with true astronomical solar terminator, 10-minute Himawari-9 live weather clouds (0 AI tokens), and golden Milky Way nebula Chat wallpapers.",
+  "logo": "logo.svg",
+  "keywords": [
+    "theme",
+    "earth",
+    "astronomy",
+    "webgl",
+    "satellite",
+    "himawari",
+    "weather",
+    "space",
+    "nebula",
+    "real-time"
+  ]
+}

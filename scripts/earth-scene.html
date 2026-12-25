@@ -1,0 +1,1233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=2560,height=1440,initial-scale=1" />
+<title>Astronomy Earth 3D Volumetric Renderer V4.4 Real-Time 2K</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 2560px;
+    height: 1440px;
+    overflow: hidden;
+    background: #060a14;
+  }
+  canvas {
+    display: block;
+    width: 2560px;
+    height: 1440px;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl" width="2560" height="1440"></canvas>
+<script type="module">
+const params = new URLSearchParams(window.location.search);
+const VIEW_W = Number(params.get('w') || 2560);
+const VIEW_H = Number(params.get('h') || 1440);
+const SUBSOLAR_LAT = Number(params.get('sunLat') || -23.4);
+const SUBSOLAR_LON = Number(params.get('sunLon') || -60.0);
+const VIEW_LAT = Number(params.get('viewLat') || 24.0);
+const VIEW_LON = Number(params.get('viewLon') || 112.0);
+const GLOBE_Y_RATIO = Number(params.get('globeY') || 0.43); // y~43% above Home bottom fade
+const CAM_DIST = Number(params.get('camDist') || 4.92);     // ~1111px diameter on 2560x1440
+
+const canvas = document.getElementById('gl');
+canvas.width = VIEW_W;
+canvas.height = VIEW_H;
+document.documentElement.style.width = `${VIEW_W}px`;
+document.documentElement.style.height = `${VIEW_H}px`;
+document.body.style.width = `${VIEW_W}px`;
+document.body.style.height = `${VIEW_H}px`;
+canvas.style.width = `${VIEW_W}px`;
+canvas.style.height = `${VIEW_H}px`;
+
+async function loadThree() {
+  const vendorUrl = params.get('threeUrl') || '/vendor/three.min.js';
+  const mode = params.get('threeKind') || 'auto';
+  if (mode !== 'umd') {
+    try {
+      const mod = await import(vendorUrl);
+      if (mod && (mod.WebGLRenderer || mod.default?.WebGLRenderer)) {
+        return mod.WebGLRenderer ? mod : mod.default;
+      }
+    } catch (_) {
+      // Fallback to classic UMD script load
+    }
+  }
+  await new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = vendorUrl;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error('Failed to load Three.js from ' + vendorUrl));
+    document.head.appendChild(s);
+  });
+  if (!window.THREE) throw new Error('window.THREE missing after script load');
+  return window.THREE;
+}
+
+function latLonToVec3(THREE, latDeg, lonDeg, r = 1.0) {
+  const lat = (latDeg * Math.PI) / 180;
+  const lon = (lonDeg * Math.PI) / 180;
+  return new THREE.Vector3(
+    r * Math.cos(lat) * Math.cos(lon),
+    r * Math.sin(lat),
+    -r * Math.cos(lat) * Math.sin(lon)
+  );
+}
+
+function makeDummyTexture(THREE, r = 0, g = 0, b = 0, a = 255) {
+  const data = new Uint8Array([r, g, b, a]);
+  const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function loadTextureSafe(THREE, loader, url, { srgb = false, wrapRepeatX = false, maxAnisotropy = 16 } = {}) {
+  if (!url) return Promise.resolve({ tex: null, ok: false });
+  return new Promise((resolve) => {
+    loader.load(
+      url,
+      (tex) => {
+        if (srgb && THREE.SRGBColorSpace) {
+          tex.colorSpace = THREE.SRGBColorSpace;
+        }
+        tex.wrapS = wrapRepeatX ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.anisotropy = maxAnisotropy;
+        tex.generateMipmaps = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.needsUpdate = true;
+        resolve({ tex, ok: true });
+      },
+      undefined,
+      () => resolve({ tex: null, ok: false })
+    );
+  });
+}
+
+// ---------------- Shared GLSL Math Utilities ----------------
+const GLSL_COMMON = /* glsl */ `
+const float PI = 3.14159265359;
+const float TWO_PI = 6.28318530718;
+
+vec3 acesToneMap(vec3 x) {
+  const float a = 2.51;
+  const float b = 0.03;
+  const float c = 2.43;
+  const float d = 0.59;
+  const float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbm4(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+  for (int i = 0; i < 4; i++) {
+    v += a * valueNoise(p);
+    p = rot * p * 2.02 + vec2(17.1, 31.7);
+    a *= 0.5;
+  }
+  return v;
+}
+
+float extractCityIntensity(vec3 nightLin) {
+  float warmDiff = max(0.0, (nightLin.r * 0.62 + nightLin.g * 0.38) - nightLin.b * 0.56);
+  float brightCore = max(0.0, min(nightLin.r, nightLin.g) - 0.058);
+  return max(warmDiff * 1.52, brightCore * 1.30);
+}
+
+// Henyey-Greenstein phase function for forward Mie scattering
+float hgPhase(float cosTheta, float g) {
+  float g2 = g * g;
+  float denom = max(0.001, 1.0 + g2 - 2.0 * g * cosTheta);
+  return (1.0 - g2) / (4.0 * PI * pow(denom, 1.5));
+}
+`;
+
+// ---------------- Layer 0: Deep Space Backdrop (Static Crisp Nebula for Zero WebP Macroblock Drift + Localized Breathing Corona) ----------------
+const BG_VERT = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+`;
+
+const BG_FRAG = /* glsl */ `
+precision highp float;
+${GLSL_COMMON}
+
+uniform sampler2D tNebulaDark;
+uniform sampler2D tNebulaLight;
+uniform vec2 uNebulaDarkSize;
+uniform vec2 uNebulaLightSize;
+uniform vec2 uResolution;
+uniform vec2 uEarthCenterUv;
+uniform float uEarthRadiusY;
+uniform vec3 uSunCamDir;
+uniform float uPhase;
+uniform float uMode;
+
+varying vec2 vUv;
+
+vec2 coverUv(vec2 uv, vec2 imgSize, vec2 viewSize) {
+  float viewAspect = viewSize.x / viewSize.y;
+  float imgAspect = imgSize.x / max(1.0, imgSize.y);
+  vec2 scale = vec2(1.0);
+  if (viewAspect > imgAspect) {
+    scale.y = imgAspect / viewAspect;
+  } else {
+    scale.x = viewAspect / imgAspect;
+  }
+  return (uv - 0.5) * scale + 0.5;
+}
+
+// Native-pixel razor-sharp starfield (1.0px–1.5px pinpoint cores at exact 2560x1440 resolution!)
+float starLayerPx(vec2 fragPx, float cellPx, float seed, float threshold, float minRadiusPx, float maxRadiusPx) {
+  vec2 id = floor(fragPx / cellPx);
+  vec2 fPx = mod(fragPx, cellPx) - cellPx * 0.5;
+
+  float rnd = hash21(id + seed);
+  if (rnd < threshold) return 0.0;
+
+  vec2 jitter = (vec2(hash21(id + seed + 17.3), hash21(id + seed + 91.7)) - 0.5) * (cellPx * 0.74);
+  vec2 dPx = fPx - jitter;
+  float distPx = length(dPx);
+
+  float normR = (rnd - threshold) / (1.0 - threshold);
+  float radiusPx = mix(minRadiusPx, maxRadiusPx, pow(normR, 2.2));
+  // Crisp sub-pixel pinpoint core (no blurry upscaled discs!)
+  float core = smoothstep(radiusPx + 0.45, max(0.0, radiusPx * 0.22), distPx);
+  // Subtle optical airglow + micro-diffraction spikes only on brightest hero stars
+  float hero = step(0.92, normR);
+  float glow = exp(-distPx * 0.55) * 0.24 * hero;
+  float crossSpike = (exp(-abs(dPx.x) * 1.4) * exp(-abs(dPx.y) * 0.28) + exp(-abs(dPx.y) * 1.4) * exp(-abs(dPx.x) * 0.28)) * 0.14 * hero;
+
+  // Static native-2K stars keep ANMF delta bounding boxes strictly confined to moving clouds on the globe
+  return (core + glow + crossSpike) * mix(0.36, 1.08, pow(normR, 0.75));
+}
+
+vec3 sampleSharpNebula(sampler2D tex, vec2 uv, vec2 texSize, float amount) {
+  vec2 stepUv = 1.0 / max(texSize, vec2(1.0));
+  vec3 c  = texture2D(tex, uv).rgb;
+  vec3 cL = texture2D(tex, clamp(uv - vec2(stepUv.x, 0.0), 0.001, 0.999)).rgb;
+  vec3 cR = texture2D(tex, clamp(uv + vec2(stepUv.x, 0.0), 0.001, 0.999)).rgb;
+  vec3 cD = texture2D(tex, clamp(uv - vec2(0.0, stepUv.y), 0.001, 0.999)).rgb;
+  vec3 cU = texture2D(tex, clamp(uv + vec2(0.0, stepUv.y), 0.001, 0.999)).rgb;
+  vec3 blur4 = 0.25 * (cL + cR + cD + cU);
+  return clamp(c + (c - blur4) * amount, 0.0, 1.0);
+}
+
+void main() {
+  float aspect = uResolution.x / uResolution.y;
+  vec2 fragPx = vUv * uResolution;
+
+  // 100% STATIC outer nebula & cosmic dust coordinates -> eliminates VP8 inter-frame macroblock drift & loop seams!
+  vec2 uvDark = clamp(coverUv(vUv, uNebulaDarkSize, uResolution), 0.001, 0.999);
+  vec2 uvLight = clamp(coverUv(vUv, uNebulaLightSize, uResolution), 0.001, 0.999);
+
+  // Subtle 5-tap micro-sharpen restores crisp nebula filament detail when upscaling 1080p -> native 2560x1440
+  vec3 darkBg = sampleSharpNebula(tNebulaDark, uvDark, uNebulaDarkSize, 0.48);
+  vec3 lightBg = sampleSharpNebula(tNebulaLight, uvLight, uNebulaLightSize, 0.22);
+
+  // Deep velvety cosmic vignette
+  vec2 edge = (vUv - 0.5) * 2.0;
+  float vig = 1.0 - dot(edge, edge) * 0.20;
+  darkBg = pow(max(darkBg, vec3(0.0)), vec3(1.08)) * mix(0.66, 0.97, clamp(vig, 0.0, 1.0));
+
+  // Static layered Milky Way volumetric cosmic dust haze + native-2K fine filament micro-detail
+  vec2 dustUv = (vUv - 0.5) * vec2(aspect, 1.0) * 1.45;
+  float dustBand = exp(-pow((vUv.y - 0.48 + (vUv.x - 0.5) * 0.42) * 2.75, 2.0));
+  float mist1 = fbm4(dustUv * 1.7 + vec2(1.2, 0.4));
+  float mist2 = fbm4(dustUv * 2.8 + vec2(4.3, 9.1));
+  float fineFilament = fbm4(dustUv * 7.2 + vec2(mist1 * 1.4, mist2 * 1.4));
+  float cosmicMist = smoothstep(0.28, 0.82, mist1 * 0.56 + mist2 * 0.28 + fineFilament * 0.16) * dustBand;
+  darkBg += vec3(0.115, 0.064, 0.026) * cosmicMist * (0.40 + 0.16 * smoothstep(0.45, 0.85, fineFilament));
+  darkBg += vec3(0.014, 0.030, 0.066) * smoothstep(0.35, 0.85, mist2) * (1.0 - dustBand) * 0.34;
+
+  // Razor-sharp native 2560x1440 multi-depth starfield (1.0px–1.5px pinpoint stars, zero blur!)
+  float s1 = starLayerPx(fragPx, 58.0, 11.7, 0.895, 0.85, 1.55);
+  float s2 = starLayerPx(fragPx, 32.0, 47.3, 0.915, 0.65, 1.15);
+  float s3 = starLayerPx(fragPx, 19.0, 89.1, 0.945, 0.45, 0.85);
+  float starSum = s1 * 1.18 + s2 * 0.78 + s3 * 0.42;
+
+  float tempHash = hash21(floor(fragPx / 18.0));
+  vec3 starCol = mix(vec3(0.80, 0.91, 1.0), vec3(1.0, 0.88, 0.68), smoothstep(0.66, 0.96, tempHash));
+
+  vec2 toEarth = (vUv - uEarthCenterUv) * vec2(aspect, 1.0);
+  float rDist = length(toEarth);
+  float outsideMask = smoothstep(uEarthRadiusY * 0.99, uEarthRadiusY * 1.18, rDist);
+  darkBg += starCol * starSum * outsideMask * 0.92;
+
+  // ---------------- Volumetric Sun-Refraction Corona (100% Static Smooth Gradient -> ZERO VP8 16x16 Checkerboard Artifacts!) ----------------
+  float limbH = max(0.0, rDist - uEarthRadiusY * 0.985);
+  vec2 radialDir = normalize(toEarth + vec2(1e-5));
+
+  float sunXyLen = length(uSunCamDir.xy);
+  vec2 rawSunScreenDir = sunXyLen > 0.02 ? (uSunCamDir.xy / sunXyLen) : vec2(0.0, 1.0);
+  // At midnight eclipse (Sun behind Earth, z < -0.5), bias peak warm corona gently toward upper-sunward limb (matching iPad photo!)
+  float deepBehind = smoothstep(-0.25, -0.82, uSunCamDir.z);
+  vec2 coronaDir = normalize(mix(rawSunScreenDir, normalize(rawSunScreenDir * 0.32 + vec2(-0.08, 0.98)), deepBehind * 0.80));
+
+  float sunAlign = max(0.0, dot(radialDir, rawSunScreenDir));
+  float coronaAlign = max(0.0, dot(radialDir, coronaDir));
+  float antiAlign = max(0.0, -dot(radialDir, coronaDir));
+
+  // Smooth static volumetric crepuscular light rays radiating from sunward refracted limb
+  float angle = atan(radialDir.y, radialDir.x);
+  float rays = 0.72 + 0.18 * sin(angle * 7.0) + 0.10 * cos(angle * 13.0);
+  float rayMask = exp(-limbH * 6.2) * pow(coronaAlign, 2.8) * rays;
+
+  // Strongly asymmetric directional atmospheric bloom (exponential falloff = zero cutoff ring, zero temporal block noise!)
+  float sunSideBoost = 0.14 + 0.98 * pow(coronaAlign, 1.55) - 0.10 * antiAlign;
+  float blueAura = (exp(-limbH * 11.5) * 0.30 + exp(-limbH * 4.4) * 0.12) * max(0.08, sunSideBoost);
+  vec3 darkAuraCol = mix(vec3(0.05, 0.22, 0.62), vec3(0.22, 0.62, 1.0), pow(coronaAlign, 1.5)) * blueAura;
+
+  // Golden-amber atmospheric sun-refraction corona peeking behind curved Earth (horizon/eclipse only, NEVER at front-lit noon)
+  float horizonOrBehind = smoothstep(0.40, -0.25, uSunCamDir.z);
+  float eclipsePeak = (0.28 + 0.72 * deepBehind) * horizonOrBehind;
+  float grazingSun = smoothstep(-0.92, 0.10, uSunCamDir.z) * smoothstep(0.48, 0.02, uSunCamDir.z);
+  float warmHalo = (
+    pow(coronaAlign, 3.2) * exp(-limbH * 6.8) * eclipsePeak * 0.42 +
+    pow(sunAlign, 4.2) * exp(-limbH * 8.6) * grazingSun * 0.36 +
+    rayMask * (0.14 + 0.16 * deepBehind) * horizonOrBehind
+  );
+  vec3 warmCorona = mix(vec3(1.0, 0.48, 0.12), vec3(1.0, 0.78, 0.40), exp(-limbH * 12.0)) * warmHalo;
+
+  darkBg += darkAuraCol + warmCorona;
+
+  // Light mode: smooth, clean, non-clipping pale-cerulean -> sky-blue atmospheric scatter (ZERO stark white cutout ring!)
+  float lightScatter = (exp(-limbH * 8.5) * 0.13 + exp(-limbH * 3.6) * 0.055) * (0.55 + 0.45 * coronaAlign);
+  vec3 lightScatterCol = mix(vec3(0.44, 0.74, 0.98), vec3(0.68, 0.88, 1.0), exp(-limbH * 12.0));
+  vec3 lightCorona = vec3(1.0, 0.90, 0.74) * (warmHalo * 0.10);
+  lightBg = mix(lightBg, clamp(lightBg + lightScatterCol * 0.34 + lightCorona, 0.0, 0.985), clamp(lightScatter * 1.4, 0.0, 0.65));
+
+  vec3 finalCol = mix(darkBg, lightBg, uMode);
+  finalCol = pow(clamp(finalCol, 0.0, 1.0), vec3(1.0 / 2.2));
+  gl_FragColor = vec4(finalCol, 1.0);
+}
+`;
+
+// ---------------- Layer 1: Hero 3D Earth Surface Sphere ----------------
+const EARTH_VERT = /* glsl */ `
+varying vec2 vUv;
+varying vec3 vWorldNormal;
+varying vec3 vWorldPos;
+
+void main() {
+  vUv = uv;
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
+  vWorldNormal = normalize(mat3(modelMatrix) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+const EARTH_FRAG = /* glsl */ `
+precision highp float;
+${GLSL_COMMON}
+
+uniform sampler2D tDay;
+uniform sampler2D tNight;
+uniform sampler2D tSpec;
+uniform sampler2D tBump;
+uniform sampler2D tNormal;
+uniform sampler2D tCloudsLive;
+uniform sampler2D tCloudsFallback;
+
+uniform float uHasSpec;
+uniform float uHasBump;
+uniform float uHasNormal;
+uniform float uHasCloudsLive;
+uniform float uHasFallbackClouds;
+
+uniform vec3 uSunDir;
+uniform vec3 uRefractPeakDir; // World-space directional peak for asymmetric limb refraction
+uniform float uPhase;
+uniform float uMode;
+
+varying vec2 vUv;
+varying vec3 vWorldNormal;
+varying vec3 vWorldPos;
+
+float sampleCloudDensity(vec2 uv) {
+  // Exact live Himawari-9 satellite coordinates (ZERO fake drift / ZERO cloud oscillation)
+  vec2 cUv = vec2(fract(uv.x), clamp(uv.y, 0.001, 0.999));
+  if (uHasCloudsLive > 0.5) {
+    return texture2D(tCloudsLive, cUv, -0.45).a;
+  } else if (uHasFallbackClouds > 0.5) {
+    vec4 fc = texture2D(tCloudsFallback, cUv, -0.45);
+    return max(fc.a, fc.r);
+  }
+  return 0.0;
+}
+
+float ggxDistribution(float NdotH, float roughness) {
+  float a = roughness * roughness;
+  float a2 = a * a;
+  float d = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+  return a2 / (PI * d * d + 1e-5);
+}
+
+float schlickFresnel(float cosTheta, float F0) {
+  return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 4.2);
+}
+
+void main() {
+  vec3 N = normalize(vWorldNormal);
+  vec3 V = normalize(cameraPosition - vWorldPos);
+  vec3 L = normalize(uSunDir);
+
+  float NdotV = clamp(dot(N, V), 0.0, 1.0);
+  float viewGrazing = 1.0 - NdotV;
+
+  // Tangent frame: T = +East (+u), B = +North (+v), N = outward
+  vec3 T = normalize(cross(vec3(0.0, 1.0, 0.0), N) + vec3(1e-5));
+  vec3 B = normalize(cross(N, T));
+
+  // Crisp negative-LOD sampling + subtle 5-tap micro-sharpen on 4K continents (tack-sharp coastlines & terrain at 2560x1440!)
+  vec2 dayStep = vec2(1.0 / 4096.0, 1.0 / 2048.0);
+  vec3 dayRaw = texture2D(tDay, vUv, -0.45).rgb;
+  vec3 dayBlur4 = 0.25 * (
+    texture2D(tDay, vUv - vec2(dayStep.x, 0.0), -0.45).rgb +
+    texture2D(tDay, vUv + vec2(dayStep.x, 0.0), -0.45).rgb +
+    texture2D(tDay, vUv - vec2(0.0, dayStep.y), -0.45).rgb +
+    texture2D(tDay, vUv + vec2(0.0, dayStep.y), -0.45).rgb
+  );
+
+  // Crisp ocean/water mask (earth-specular.png: white = ocean, black = land)
+  float oceanMask = 0.0;
+  if (uHasSpec > 0.5) {
+    oceanMask = smoothstep(0.16, 0.58, texture2D(tSpec, vUv, -0.45).r);
+  } else {
+    oceanMask = smoothstep(0.015, 0.09, dayRaw.b - max(dayRaw.r, dayRaw.g) * 0.85);
+  }
+  float landMask = 1.0 - oceanMask;
+  vec3 dayTex = clamp(dayRaw + (dayRaw - dayBlur4) * (0.40 * landMask + 0.14 * oceanMask), 0.0, 1.0);
+  vec3 nightTex = texture2D(tNight, vUv, -0.55).rgb;
+
+  // ---------------- 1. CINEMATIC MOUNTAIN RELIEF (4K 1-Texel Bump + Normal — sculpted crisp ridges, zero mush!) ----------------
+  vec3 Nland = N;
+  if (uHasNormal > 0.5) {
+    vec3 nMap = texture2D(tNormal, vUv, -0.40).rgb * 2.0 - 1.0;
+    float normStrength = 0.82 * landMask;
+    Nland = normalize(T * (nMap.x * normStrength) + B * (nMap.y * normStrength) + N * max(0.45, nMap.z));
+  }
+  if (uHasBump > 0.5) {
+    vec2 bStep = vec2(1.0 / 4096.0, 1.0 / 2048.0);
+    float hL = texture2D(tBump, vUv - vec2(bStep.x, 0.0), -0.40).r;
+    float hR = texture2D(tBump, vUv + vec2(bStep.x, 0.0), -0.40).r;
+    float hD = texture2D(tBump, vUv - vec2(0.0, bStep.y), -0.40).r;
+    float hU = texture2D(tBump, vUv + vec2(0.0, bStep.y), -0.40).r;
+    float bumpStrength = 0.28 * landMask;
+    Nland = normalize(Nland + (T * (hL - hR) + B * (hD - hU)) * bumpStrength);
+  }
+
+  // Keep diffuse ocean normal static (zero bitrate waste across sunlit oceans!); animate micro-waves ONLY inside GGX sunglint cone!
+  vec3 Nsurf = normalize(mix(Nland, N, oceanMask));
+
+  float NdotL = dot(N, L);
+  float NdotL_surf = dot(Nsurf, L);
+
+  float dayFactor = smoothstep(-0.12, 0.24, NdotL);
+  // Tighter nightMask prevents stray polar-limb city speckles at bright noon!
+  float nightMask = 1.0 - smoothstep(-0.18, -0.01, NdotL);
+  float twilight = exp(-pow((NdotL - 0.028) / 0.085, 2.0));
+
+  // ---------------- 2. REAL 3D CAST CLOUD SHADOWS ON GROUND ----------------
+  float cloudHeight = 0.0135;
+  float shadowRayLen = cloudHeight / max(0.22, abs(NdotL) + 0.14);
+  shadowRayLen = min(shadowRayLen, 0.046);
+  float cosLat = max(0.22, length(N.xz));
+  vec2 sunUvStep = vec2(
+    (dot(L, T) * shadowRayLen) / (TWO_PI * cosLat),
+    (dot(L, B) * shadowRayLen) / PI
+  );
+  float cSh0 = sampleCloudDensity(vUv + sunUvStep);
+  float cSh1 = sampleCloudDensity(vUv + sunUvStep * 0.72 + vec2(0.0005, 0.0008));
+  float cSh2 = sampleCloudDensity(vUv + sunUvStep * 1.25 - vec2(0.0005, 0.0008));
+  float cloudShadow = (cSh0 * 0.50 + cSh1 * 0.25 + cSh2 * 0.25);
+  float cloudDirectlyAbove = sampleCloudDensity(vUv);
+
+  // ---------------- 3. DAY SIDE (Vivid Blue Marble + Tight Crystalline Champagne-Gold Ocean Sunglint) ----------------
+  float dayLuma = dot(dayTex, vec3(0.2126, 0.7152, 0.0722));
+  vec3 vividDay = mix(vec3(dayLuma), dayTex, 1.20);
+
+  vec3 oceanDayAlbedo = vividDay * vec3(0.52, 0.86, 1.30) + vec3(0.002, 0.011, 0.038);
+  vec3 landDayAlbedo  = vividDay * vec3(1.08, 1.03, 0.94);
+  vec3 dayAlbedo = mix(landDayAlbedo, oceanDayAlbedo, oceanMask);
+
+  vec3 sunColor = mix(vec3(1.03, 1.00, 0.96), vec3(1.45, 0.68, 0.26), twilight * 0.85);
+
+  float directDiff = pow(max(0.0, NdotL_surf), 0.84);
+  float wrapSky = clamp(dot(Nsurf, normalize(N + vec3(0.0, 0.35, 0.0))) * 0.5 + 0.5, 0.0, 1.0);
+  float valleyAmbient = 0.11 + 0.15 * wrapSky;
+  vec3 dayColor = dayAlbedo * (directDiff * 1.18 * sunColor + vec3(0.18, 0.30, 0.56) * valleyAmbient * smoothstep(-0.08, 0.28, NdotL));
+
+  // TIGHT CRYSTALLINE GGX OCEAN SUNGLINT (anchored static micro-wave facets, zero fake oscillation)
+  vec3 H = normalize(L + V);
+  float glintConeMask = smoothstep(0.84, 0.94, max(0.0, dot(N, H))) * oceanMask * smoothstep(-0.03, 0.20, NdotL);
+  float nA = 0.5;
+  float nB = 0.5;
+  vec3 Nocean = N;
+  if (glintConeMask > 0.001) {
+    nA = valueNoise(vUv * vec2(460.0, 230.0));
+    nB = valueNoise(vUv * vec2(820.0, 410.0));
+    Nocean = normalize(N + (T * (nA - 0.5) + B * (nB - 0.5)) * 0.042 * glintConeMask);
+  }
+  float NdotH = max(0.0, dot(Nocean, H));
+  float HdotV = max(0.0, dot(H, V));
+  float F_sun = schlickFresnel(HdotV, 0.030);
+
+  // Organic isotropic ocean sparkle shimmer across the reflection cone (zero regular stripe bands!)
+  float waveBreakup = 0.68 + 0.54 * (nA * 0.55 + nB * 0.45);
+  float ggxTight = ggxDistribution(NdotH, 0.090) * 0.045;
+  float ggxSpark = ggxDistribution(NdotH, 0.150) * 0.105 * waveBreakup;
+  // Crisp cloud shadows slice sharply across the ocean sunglint!
+  float glintShadowCut = 1.0 - smoothstep(0.06, 0.42, cloudShadow) * 0.96;
+  float sunVis = smoothstep(-0.03, 0.20, NdotL) * glintShadowCut * smoothstep(0.84, 0.91, max(0.0, dot(N, H)));
+
+  // Warm champagne-gold at noon -> blazing molten amber-gold at sunset!
+  vec3 glintTint = mix(vec3(1.24, 1.12, 0.86), vec3(1.68, 0.84, 0.30), twilight * 0.88);
+  vec3 oceanSpec = (ggxTight * vec3(1.30, 1.18, 0.92) + ggxSpark * glintTint)
+                 * (0.42 + 0.58 * F_sun) * oceanMask * sunVis;
+  dayColor += oceanSpec;
+
+  // Grazing Fresnel Sky Reflection off curved daytime oceans (gives liquid 3D sphere curvature!)
+  float fresnelOcean = schlickFresnel(NdotV, 0.028) * oceanMask;
+  vec3 daySkyRefl = mix(vec3(0.18, 0.54, 1.04), vec3(1.12, 0.60, 0.26), twilight * 0.55);
+  dayColor += daySkyRefl * fresnelOcean * (0.28 + 0.50 * dayFactor) * (1.0 - cloudDirectlyAbove * 0.68);
+
+  // Crisp 3D cast cloud shadows on sunlit oceans & continents
+  vec3 shadowTint = mix(vec3(0.20, 0.30, 0.48), vec3(1.0), 1.0 - cloudShadow * 0.76 * dayFactor);
+  dayColor *= shadowTint;
+
+  // ---------------- 4. NIGHT SIDE (Deep Velvety Obsidian-Indigo Core Shadow + Glossy Curved Ocean Fresnel + Molten Cities) ----------------
+  // Strong 3D spherical lighting curvature: deep dark obsidian-indigo core away from limb, glossy Fresnel sky sheen curving over the ocean horizon!
+  vec3 keyNightDir = normalize(mix(uRefractPeakDir, normalize(vec3(-0.32, 0.58, 0.75)), 0.42));
+  float nightSphereGrad = smoothstep(-0.48, 0.92, dot(N, keyNightDir));
+  float coreShadow = mix(0.26, 1.0, pow(viewGrazing, 1.35) * 0.58 + nightSphereGrad * 0.42);
+
+  float nightRelief = clamp(dot(Nland, normalize(vec3(-0.45, 0.62, 0.64))), 0.0, 1.0);
+  float reliefHighlight = pow(nightRelief, 1.4) * 0.44 + 0.56;
+
+  // Deep velvety obsidian-indigo ocean core -> dramatically contrasts with curved glossy sapphire-cyan Fresnel sheen near horizon!
+  vec3 nightOceanCore = vec3(0.0008, 0.0028, 0.0115) + vividDay * vec3(0.011, 0.036, 0.118) * (0.22 + 0.58 * nightSphereGrad) * coreShadow;
+  float oceanCurvatureAlign = smoothstep(-0.55, 0.85, dot(N, uRefractPeakDir));
+  vec3 nightSkyRefl = mix(vec3(0.035, 0.14, 0.42), vec3(0.20, 0.46, 0.86), oceanCurvatureAlign);
+  vec3 nightOcean = nightOceanCore + nightSkyRefl * fresnelOcean * (0.72 + 0.58 * oceanCurvatureAlign);
+
+  // Sculpted tactile night continents (readable bronze-slate with 3D spherical falloff)
+  vec3 nightLand = (vividDay * vec3(0.25, 0.185, 0.135) + vec3(0.003, 0.005, 0.010))
+                 * (0.36 + 0.66 * nightSphereGrad) * reliefHighlight;
+
+  float nightCloudAO = 1.0 - smoothstep(0.055, 0.16, cloudDirectlyAbove) * cloudDirectlyAbove * 0.34;
+  vec3 nightBase = mix(nightLand, nightOcean, oceanMask) * nightCloudAO;
+  nightBase *= mix(1.0, 1.22, uMode);
+
+  // Diamond-Sharp Pinpoint Golden-Amber Black Marble City Lights (5-tap local contrast + 100% static for razor-sharp WebP!)
+  vec2 nTexel = vec2(1.0 / 3840.0, 1.0 / 1920.0);
+  float rawCity = extractCityIntensity(nightTex);
+  float cL = extractCityIntensity(texture2D(tNight, vUv - vec2(nTexel.x, 0.0), -0.55).rgb);
+  float cR = extractCityIntensity(texture2D(tNight, vUv + vec2(nTexel.x, 0.0), -0.55).rgb);
+  float cD = extractCityIntensity(texture2D(tNight, vUv - vec2(0.0, nTexel.y), -0.55).rgb);
+  float cU = extractCityIntensity(texture2D(tNight, vUv + vec2(0.0, nTexel.y), -0.55).rgb);
+  float cAvg4 = 0.25 * (cL + cR + cD + cU);
+  // Subtle unsharp local-contrast boost resolves sparkling individual megacity clusters & urban beads without ringing!
+  float sharpCity = clamp(rawCity + (rawCity - cAvg4) * 1.12, 0.0, 1.65);
+
+  vec2 px = vec2(0.00042, 0.00084);
+  float blurCity = (
+    cL + cR + cD + cU +
+    extractCityIntensity(texture2D(tNight, vUv + vec2( px.x,  px.y), -0.35).rgb) * 0.65 +
+    extractCityIntensity(texture2D(tNight, vUv + vec2(-px.x, -px.y), -0.35).rgb) * 0.65 +
+    extractCityIntensity(texture2D(tNight, vUv + vec2( px.x, -px.y), -0.35).rgb) * 0.65 +
+    extractCityIntensity(texture2D(tNight, vUv + vec2(-px.x,  px.y), -0.35).rgb) * 0.65
+  ) / 6.6;
+
+  float cityCore = pow(smoothstep(0.016, 0.40, sharpCity), 0.84);
+  float cityPinpoint = pow(smoothstep(0.14, 0.62, sharpCity), 1.35);
+  float cityHalo = pow(smoothstep(0.006, 0.34, blurCity), 0.98);
+
+  vec3 colAmberHalo = vec3(1.38, 0.38, 0.016);
+  vec3 colGoldMid   = vec3(2.05, 0.88, 0.048);
+  vec3 colGoldCore  = vec3(2.95, 1.88, 0.520);
+
+  // Horizon air-mass + bright daytime camera-exposure naturally veil faint polar-limb dots at full noon (zero stray speckles!)
+  float dayExposure = smoothstep(0.28, 0.58, dot(normalize(cameraPosition), L));
+  float cityHorizonAtten = smoothstep(0.05, 0.24, NdotV) * (1.0 - dayExposure);
+  vec3 cityGlow = (
+    colAmberHalo * cityHalo * 0.82 +
+    mix(colGoldMid, colGoldCore, smoothstep(0.24, 0.84, cityCore)) * cityCore * 2.55 +
+    vec3(3.20, 2.55, 1.25) * cityPinpoint * 0.85
+  ) * nightMask * cityHorizonAtten;
+
+  vec3 nightColor = nightBase + cityGlow;
+
+  // ---------------- 5. COMBINE DAY + NIGHT + DELICATE NATURAL SUNSET TERMINATOR ----------------
+  vec3 surface = mix(nightColor, dayColor, dayFactor);
+  surface = surface * mix(vec3(1.0), vec3(1.16, 0.92, 0.62), twilight * 0.52);
+  surface += vec3(0.95, 0.36, 0.06) * twilight * mix(0.062, 0.020, oceanMask) * (0.45 + 0.55 * viewGrazing);
+
+  // ---------------- 6. VOLUMETRIC SURFACE AERIAL-PERSPECTIVE FOG & STRONGLY ASYMMETRIC DIRECTIONAL LIMB REFRACTION ----------------
+  float airMass = clamp(exp(viewGrazing * 3.85) * 0.036 - 0.036, 0.0, 1.0);
+  float horizonBand = pow(viewGrazing, 3.1);
+  float crispLimb = pow(viewGrazing, 7.2);
+
+  // Directional limb illumination factor:
+  // Combines true solar incidence (day/sunset/noon) AND directional eclipse-refraction arc (midnight)!
+  float behindSun = smoothstep(0.15, -0.75, dot(normalize(-cameraPosition), L));
+  float sunwardDay = smoothstep(-0.22, 0.62, NdotL);
+  // Directional tangent alignment with the peak refraction side (top/sunward at midnight, true sun side at sunset/noon)
+  float peakAlign = smoothstep(-0.65, 0.85, dot(N, uRefractPeakDir));
+  float dirLit = mix(sunwardDay, peakAlign, behindSun * 0.85);
+
+  // Volumetric Rayleigh + Mie aerial fog color
+  vec3 dayAerialFog = mix(vec3(0.14, 0.44, 0.96), vec3(0.46, 0.82, 1.20), horizonBand);
+  vec3 twilightAerialFog = vec3(1.08, 0.50, 0.18);
+  vec3 nightAerialFog = mix(vec3(0.012, 0.052, 0.175), vec3(0.14, 0.42, 0.88), dirLit);
+
+  vec3 aerialFogCol = mix(nightAerialFog, dayAerialFog, dayFactor);
+  aerialFogCol = mix(aerialFogCol, twilightAerialFog, twilight * (0.30 + 0.60 * horizonBand));
+  aerialFogCol = mix(aerialFogCol, mix(aerialFogCol, vec3(0.38, 0.72, 1.04), 0.45), uMode);
+
+  float fogMix = clamp(airMass * mix(0.48 + 0.30 * dirLit, 0.84, dayFactor), 0.0, 0.82);
+  surface = mix(surface, aerialFogCol, fogMix);
+
+  // STRONGLY ASYMMETRIC CHROMATIC LIMB REFRACTION (ZERO uniform 360° bright white ring!):
+  // Anti-solar dark edge tapers to thin, dark, velvety midnight-sapphire; sunward edge blazes gold -> ice-cyan -> azure!
+  float darkSideTaper = mix(0.14, 1.08, pow(dirLit, 1.35));
+  vec3 rayleighRim = mix(vec3(0.04, 0.18, 0.55), vec3(0.32, 0.78, 1.25), dirLit) * horizonBand * 0.78 * darkSideTaper;
+
+  float warmRefract = clamp(twilight * 0.92 + behindSun * pow(peakAlign, 1.8) * 0.85, 0.0, 1.0);
+  vec3 mieRefractRim = mix(vec3(0.48, 0.82, 1.15), vec3(1.38, 0.68, 0.20), warmRefract * 0.82)
+                     * crispLimb * (0.12 + 0.98 * pow(dirLit, 1.5) + 0.55 * warmRefract);
+  vec3 iceEdge = vec3(0.80, 0.95, 1.16) * pow(viewGrazing, 11.0) * pow(dirLit, 1.8) * 0.92;
+
+  float modeRimScale = mix(1.0, 0.58, uMode);
+  surface += (rayleighRim + mieRefractRim + iceEdge) * modeRimScale;
+
+  vec3 mapped = acesToneMap(surface);
+  mapped = pow(mapped, vec3(1.0 / 2.2));
+  gl_FragColor = vec4(mapped, 1.0);
+}
+`;
+
+// ---------------- Layer 2: Elevated 3D Live Weather Cloud Sphere (r = 1.0085, 3D Self-Shadowing + Rich Volumetric City-Light Cloud Bloom!) ----------------
+const CLOUD_VERT = /* glsl */ `
+varying vec2 vUv;
+varying vec3 vWorldNormal;
+varying vec3 vWorldPos;
+
+void main() {
+  vUv = uv;
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
+  vWorldNormal = normalize(mat3(modelMatrix) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+const CLOUD_FRAG = /* glsl */ `
+precision highp float;
+${GLSL_COMMON}
+
+uniform sampler2D tCloudsLive;
+uniform sampler2D tCloudsFallback;
+uniform sampler2D tNight;
+
+uniform float uHasCloudsLive;
+uniform float uHasFallbackClouds;
+
+uniform vec3 uSunDir;
+uniform vec3 uRefractPeakDir;
+uniform float uPhase;
+uniform float uMode;
+
+varying vec2 vUv;
+varying vec3 vWorldNormal;
+varying vec3 vWorldPos;
+
+float sampleCloudRaw(vec2 driftUv) {
+  if (uHasCloudsLive > 0.5) {
+    return texture2D(tCloudsLive, driftUv, -0.45).a;
+  } else if (uHasFallbackClouds > 0.5) {
+    vec4 fc = texture2D(tCloudsFallback, driftUv, -0.45);
+    return max(fc.a, fc.r);
+  }
+  return 0.0;
+}
+
+float sampleCloud(vec2 uv) {
+  // Exact live Himawari-9 satellite UV (ZERO fake oscillation / ZERO periodic offset)
+  vec2 cloudUv = vec2(fract(uv.x), clamp(uv.y, 0.001, 0.999));
+  float cC = sampleCloudRaw(cloudUv);
+  if (cC < 0.008) return 0.0;
+
+  // 5-tap micro-sharpen on 4K live Himawari-9 clouds + fine high-frequency procedural cumulus micro-structure
+  vec2 cStep = vec2(1.0 / 4096.0, 1.0 / 2048.0);
+  float cAvg = 0.25 * (
+    sampleCloudRaw(vec2(fract(cloudUv.x - cStep.x), cloudUv.y)) +
+    sampleCloudRaw(vec2(fract(cloudUv.x + cStep.x), cloudUv.y)) +
+    sampleCloudRaw(vec2(cloudUv.x, clamp(cloudUv.y - cStep.y, 0.001, 0.999))) +
+    sampleCloudRaw(vec2(cloudUv.x, clamp(cloudUv.y + cStep.y, 0.001, 0.999)))
+  );
+  float sharp = clamp(cC + (cC - cAvg) * 0.45, 0.0, 1.0);
+
+  // Multi-octave cumulus micro-detail anchored to true satellite cloud coordinates
+  float micro1 = fbm4(cloudUv * vec2(185.0, 92.0));
+  float cumulusDetail = micro1 - 0.50;
+  float fringeWeight = smoothstep(0.06, 0.32, sharp) * (1.0 - smoothstep(0.72, 0.98, sharp));
+  float outC = clamp(sharp + cumulusDetail * 0.18 * fringeWeight, 0.0, 1.0);
+  return outC * smoothstep(0.055, 0.14, outC);
+}
+
+void main() {
+  vec3 N = normalize(vWorldNormal);
+  vec3 V = normalize(cameraPosition - vWorldPos);
+  vec3 L = normalize(uSunDir);
+
+  float NdotV = clamp(dot(N, V), 0.0, 1.0);
+  float NdotL = dot(N, L);
+
+  float shellEdgeFade = smoothstep(0.0, 0.14, NdotV);
+
+  float cloudAlpha = sampleCloud(vUv);
+  if (cloudAlpha < 0.045 || shellEdgeFade < 0.005) discard;
+
+  // ---------------- 1. 3D VOLUMETRIC CLOUD SELF-SHADOWING ----------------
+  vec3 T = normalize(cross(vec3(0.0, 1.0, 0.0), N) + vec3(1e-5));
+  vec3 B = normalize(cross(N, T));
+  vec2 sunStep = vec2(dot(L, T) * 0.0015, dot(L, B) * 0.0030);
+
+  float cSun1 = sampleCloud(vUv + sunStep);
+  float cSun2 = sampleCloud(vUv + sunStep * 2.2);
+  float ridgeLight = clamp((cloudAlpha - (cSun1 * 0.65 + cSun2 * 0.35)) * 2.5, -0.55, 0.74);
+  float selfShadow = clamp(1.0 - (cSun1 * 0.45 + cSun2 * 0.35) * 0.52 + ridgeLight * 0.44, 0.42, 1.34);
+
+  float dayFactor = smoothstep(-0.12, 0.24, NdotL);
+  float nightMask = 1.0 - smoothstep(-0.16, 0.02, NdotL);
+  float twilight = exp(-pow((NdotL - 0.028) / 0.11, 2.0));
+
+  vec3 sunTint = mix(vec3(1.02, 1.00, 0.97), vec3(1.52, 0.64, 0.20), twilight * 0.90);
+
+  // Sunlit puffy 3D clouds
+  float sunDiffuse = pow(max(0.0, NdotL), 0.64);
+  vec3 dayCloudBase = mix(vec3(0.30, 0.42, 0.64), vec3(1.06, 1.04, 1.02), clamp(sunDiffuse * selfShadow * 1.12, 0.0, 1.0));
+  vec3 dayCloud = dayCloudBase * (0.28 + 0.95 * sunDiffuse) * sunTint;
+
+  // Golden-amber Mie silver-lining glowing through thin cloud fringes right at terminator
+  float thinEdge = cloudAlpha * (1.0 - cloudAlpha * 0.68);
+  vec3 silverLining = vec3(1.62, 0.62, 0.15) * twilight * (0.42 + 0.92 * thinEdge);
+  dayCloud += silverLining;
+
+  // Night clouds: deep sculpted indigo-cobalt wisps (rich directional depth, NOT flat gray!)
+  float dirLit = smoothstep(-0.60, 0.85, dot(N, uRefractPeakDir));
+  float nightLimbLit = 0.38 + 0.62 * dirLit * (0.45 + 0.55 * pow(1.0 - NdotV, 1.4));
+  vec3 nightCloud = mix(vec3(0.016, 0.042, 0.115), vec3(0.11, 0.21, 0.38), smoothstep(0.24, 0.88, cloudAlpha))
+                  * (0.72 + 0.38 * selfShadow) * nightLimbLit;
+  nightCloud *= mix(1.0, 1.24, uMode);
+
+  // ---------------- 2. RICH VOLUMETRIC CITY-LIGHT UPLIGHT SCATTER THROUGH NIGHT CLOUDS! ----------------
+  // Dual-ring max+avg gather of Black Marble city lights directly beneath the elevated cloud deck
+  // Ensures megacities (N. China, Yangtze/Pearl Deltas, Seoul, Tokyo, India) warmly illuminate translucent clouds above them!
+  vec2 r1 = vec2(0.0018, 0.0036);
+  vec2 r2 = vec2(0.0044, 0.0088);
+  float c0  = extractCityIntensity(texture2D(tNight, vUv).rgb);
+  float c1a = extractCityIntensity(texture2D(tNight, vUv + vec2( r1.x,  0.0)).rgb);
+  float c1b = extractCityIntensity(texture2D(tNight, vUv + vec2(-r1.x,  0.0)).rgb);
+  float c1c = extractCityIntensity(texture2D(tNight, vUv + vec2( 0.0,  r1.y)).rgb);
+  float c1d = extractCityIntensity(texture2D(tNight, vUv + vec2( 0.0, -r1.y)).rgb);
+  float c2a = extractCityIntensity(texture2D(tNight, vUv + vec2( r2.x,  r2.y)).rgb);
+  float c2b = extractCityIntensity(texture2D(tNight, vUv + vec2(-r2.x, -r2.y)).rgb);
+  float c2c = extractCityIntensity(texture2D(tNight, vUv + vec2( r2.x, -r2.y)).rgb);
+  float c2d = extractCityIntensity(texture2D(tNight, vUv + vec2(-r2.x,  r2.y)).rgb);
+
+  float ringAvg = (c0 * 2.0 + c1a + c1b + c1c + c1d + (c2a + c2b + c2c + c2d) * 0.75) / 9.0;
+  float ringMax = max(max(c0, max(max(c1a, c1b), max(c1c, c1d))), max(max(c2a, c2b), max(c2c, c2d)) * 0.72);
+  float cityUnder = ringAvg * 1.55 + ringMax * 0.48;
+
+  float cityDiffuse = pow(smoothstep(0.003, 0.22, cityUnder), 0.62);
+  // Warm base night cloud tint over urban centers so blue night cloud + orange city light never desaturates to silver-gray!
+  float dayExposureCloud = smoothstep(0.28, 0.58, dot(normalize(cameraPosition), L));
+  float urbanWarmMask = cityDiffuse * nightMask * (1.0 - dayExposureCloud);
+  nightCloud = mix(nightCloud, vec3(0.26, 0.11, 0.025) * (0.6 + 0.4 * selfShadow), clamp(urbanWarmMask * 0.85, 0.0, 0.85));
+  // Translucent cloud layers glow rich molten golden-amber from urban uplight beneath; clear skies stay crisp!
+  float scatterTransmit = 0.78 + 0.72 * (1.0 - cloudAlpha * 0.45);
+  vec3 cityCloudBloom = mix(vec3(1.85, 0.54, 0.04), vec3(2.45, 1.08, 0.14), cityDiffuse)
+                      * cityDiffuse * scatterTransmit * nightMask * (1.0 - dayExposureCloud) * 2.10;
+  nightCloud += cityCloudBloom;
+
+  vec3 cloudCol = mix(nightCloud, dayCloud, dayFactor);
+
+  // Subtle limb aerial-perspective tinting on clouds curving near horizon
+  float viewGrazing = 1.0 - NdotV;
+  vec3 limbTint = mix(vec3(0.04, 0.16, 0.46) * (0.35 + 0.95 * dirLit), vec3(0.42, 0.76, 1.12), dayFactor);
+  limbTint = mix(limbTint, vec3(1.22, 0.54, 0.18), twilight * 0.65);
+  cloudCol = mix(cloudCol, limbTint, pow(viewGrazing, 2.8) * 0.48);
+
+  // Keep night clouds gracefully translucent over bright city pinpoints while letting warm illuminated cloud haze glow around them!
+  float cityPinpoint = pow(smoothstep(0.018, 0.36, c0), 0.78);
+  float outAlpha = cloudAlpha * mix(0.70, 0.92, dayFactor) * shellEdgeFade;
+  outAlpha *= (1.0 - cityPinpoint * nightMask * 0.36);
+
+  vec3 mapped = acesToneMap(cloudCol);
+  mapped = pow(mapped, vec3(1.0 / 2.2));
+  gl_FragColor = vec4(mapped, clamp(outAlpha, 0.0, 0.93));
+}
+`;
+
+// ---------------- Layer 3: Upper High-Altitude Volumetric Mist & Cirrus Veil Sphere (r = 1.019) ----------------
+const MIST_VERT = /* glsl */ `
+varying vec2 vUv;
+varying vec3 vWorldNormal;
+varying vec3 vWorldPos;
+
+void main() {
+  vUv = uv;
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
+  vWorldNormal = normalize(mat3(modelMatrix) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+const MIST_FRAG = /* glsl */ `
+precision highp float;
+${GLSL_COMMON}
+
+uniform sampler2D tCloudsLive;
+uniform float uHasCloudsLive;
+uniform vec3 uSunDir;
+uniform vec3 uRefractPeakDir;
+uniform float uPhase;
+uniform float uMode;
+
+varying vec2 vUv;
+varying vec3 vWorldNormal;
+varying vec3 vWorldPos;
+
+void main() {
+  vec3 N = normalize(vWorldNormal);
+  vec3 V = normalize(cameraPosition - vWorldPos);
+  vec3 L = normalize(uSunDir);
+
+  float NdotV = clamp(dot(N, V), 0.0, 1.0);
+  float NdotL = dot(N, L);
+  float viewGrazing = 1.0 - NdotV;
+
+  float outerFeather = smoothstep(0.0, 0.22, NdotV);
+
+  // Exact real-time upper-altitude cirrus UV (ZERO fake drift / ZERO oscillation)
+  vec2 jetUv = vec2(fract(vUv.x), clamp(vUv.y, 0.002, 0.998));
+
+  float liveTop = 0.0;
+  if (uHasCloudsLive > 0.5) {
+    liveTop = (
+      texture2D(tCloudsLive, jetUv).a +
+      texture2D(tCloudsLive, jetUv + vec2(0.0035, 0.0018)).a +
+      texture2D(tCloudsLive, jetUv - vec2(0.0035, 0.0018)).a
+    ) / 3.0;
+  }
+  vec2 cirrusCoord = vec2(vUv.x * 18.0, vUv.y * 30.0);
+  float cirrusNoise = fbm4(cirrusCoord + vec2(fbm4(cirrusCoord * 0.7) * 1.2, 0.0));
+  // Physically anchor high-altitude cirrus blow-off to dense weather systems so clear skies & cities stay razor-sharp & static!
+  float cirrusWisps = smoothstep(0.50, 0.84, cirrusNoise) * smoothstep(0.14, 0.46, liveTop);
+
+  float limbMist = pow(viewGrazing, 2.5) * 0.58;
+
+  float dayFactor = smoothstep(-0.14, 0.26, NdotL);
+  float twilight = exp(-pow((NdotL - 0.025) / 0.10, 2.0));
+  float behindSun = smoothstep(0.15, -0.75, dot(normalize(-cameraPosition), L));
+  float peakAlign = smoothstep(-0.65, 0.85, dot(N, uRefractPeakDir));
+  float dirLit = mix(smoothstep(-0.22, 0.62, NdotL), peakAlign, behindSun * 0.85);
+
+  vec3 dayMistCol = mix(vec3(0.32, 0.72, 1.18), vec3(0.92, 0.97, 1.05), cirrusWisps * 0.65);
+  vec3 twilightMistCol = vec3(1.18, 0.52, 0.18);
+  vec3 nightMistCol = mix(vec3(0.02, 0.09, 0.30), vec3(0.24, 0.58, 1.02), dirLit);
+
+  vec3 mistCol = mix(nightMistCol, dayMistCol, dayFactor);
+  mistCol = mix(mistCol, twilightMistCol, twilight * (0.28 + 0.55 * pow(viewGrazing, 1.8) + 0.40 * cirrusWisps));
+  mistCol += vec3(0.92, 0.46, 0.16) * behindSun * pow(peakAlign, 2.0) * pow(viewGrazing, 3.0) * (1.0 - dayFactor) * 0.62;
+
+  mistCol = mix(mistCol, mix(mistCol, vec3(0.56, 0.82, 1.04), 0.42), uMode);
+
+  float alpha = (cirrusWisps * mix(0.12, 0.24, dayFactor) + limbMist * mix(0.10 + 0.42 * dirLit, 0.54, dayFactor))
+              * outerFeather;
+
+  vec3 mapped = acesToneMap(mistCol);
+  mapped = pow(mapped, vec3(1.0 / 2.2));
+  gl_FragColor = vec4(mapped, clamp(alpha, 0.0, 0.58));
+}
+`;
+
+// ---------------- Layer 4: Physical Multi-Layer Asymmetric Rayleigh + Mie Chromatic Outer Atmosphere Shell ----------------
+const HALO_VERT = /* glsl */ `
+varying vec3 vWorldPos;
+void main() {
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+const HALO_FRAG = /* glsl */ `
+precision highp float;
+${GLSL_COMMON}
+
+uniform vec3 uSunDir;
+uniform vec3 uRefractPeakDir;
+uniform float uPhase;
+uniform float uMode;
+uniform float uHaloRadius;
+
+varying vec3 vWorldPos;
+
+void main() {
+  vec3 O = cameraPosition;
+  vec3 D = normalize(vWorldPos - O);
+  float b = length(cross(O, D));
+
+  float h = clamp((b - 0.996) / (uHaloRadius - 0.996), 0.0, 1.0);
+  float outerFade = smoothstep(1.0, 0.64, h);
+
+  float tClosest = dot(-O, D);
+  vec3 limbDir = normalize(O + D * tClosest);
+  vec3 L = normalize(uSunDir);
+
+  float sunAlign = dot(limbDir, L);
+  float sunwardDay = smoothstep(-0.22, 0.66, sunAlign);
+  float twilightEdge = exp(-pow((sunAlign - 0.04) / 0.32, 2.0));
+
+  float behindSun = smoothstep(0.15, -0.75, dot(normalize(-O), L));
+  float peakAlign = smoothstep(-0.62, 0.88, dot(limbDir, uRefractPeakDir));
+  float dirLit = mix(sunwardDay, peakAlign, behindSun * 0.86);
+
+  float cosViewSun = dot(D, L);
+  float miePhase = clamp(hgPhase(cosViewSun, 0.58) * 1.45, 0.0, 1.6);
+
+  // Two exponential atmospheric scale heights (scale height itself thins on the dark anti-solar side!)
+  float darkCompress = mix(1.55, 0.95, dirLit);
+  float lowerMie    = exp(-h * 14.0 * darkCompress);
+  float midRayleigh = exp(-h * 5.0 * darkCompress);
+  float exosphere   = pow(1.0 - h, 2.8);
+
+  // STRONGLY ASYMMETRIC: radiant multi-stop chromatic refraction on sunward arc vs thin dark midnight-sapphire on anti-solar limb!
+  float dirIntensity = mix(0.14, 1.18, pow(dirLit, 1.35));
+  float warmRefract = clamp(twilightEdge * 0.92 + behindSun * pow(peakAlign, 2.0) * 0.92, 0.0, 1.0);
+
+  vec3 colInnerRefract = mix(vec3(0.45, 0.82, 1.08), vec3(1.36, 0.66, 0.18), warmRefract * 0.84);
+  vec3 colMidCyan      = mix(vec3(0.05, 0.22, 0.62), vec3(0.36, 0.84, 1.10), dirLit);
+  vec3 colOuterAzure   = mix(vec3(0.02, 0.10, 0.36), vec3(0.14, 0.48, 0.98), dirLit);
+
+  vec3 colDark = (
+    colInnerRefract * lowerMie    * (0.56 * dirIntensity + 0.42 * warmRefract) +
+    colMidCyan      * midRayleigh * (0.58 * dirIntensity + 0.12 * miePhase * dirLit) +
+    colOuterAzure   * exosphere   * (0.28 * dirIntensity)
+  ) * outerFade;
+
+  // Light mode: delicate translucent pale-cerulean -> sky-blue atmospheric scatter (NEVER clips into a stark white ring!)
+  vec3 colLight = (
+    mix(vec3(0.36, 0.72, 0.98), vec3(0.95, 0.80, 0.56), warmRefract * 0.42) * lowerMie * (0.14 + 0.26 * dirLit) +
+    vec3(0.24, 0.62, 0.94) * midRayleigh * (0.12 + 0.20 * dirLit) +
+    vec3(0.18, 0.52, 0.88) * exosphere * 0.10
+  ) * outerFade;
+
+  vec3 finalCol = mix(colDark, colLight, uMode);
+  gl_FragColor = vec4(finalCol, 1.0);
+}
+`;
+
+async function init() {
+  const THREE = await loadThree();
+
+  const renderer = new THREE.WebGLRenderer({
+    canvas,
+    antialias: true,
+    alpha: false,
+    preserveDrawingBuffer: true,
+    powerPreference: 'high-performance',
+  });
+  renderer.setPixelRatio(1);
+  renderer.setSize(VIEW_W, VIEW_H, false);
+  renderer.autoClear = false;
+  if (THREE.SRGBColorSpace !== undefined) {
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+  }
+
+  const loader = new THREE.TextureLoader();
+  const maxAniso = Math.min(16, renderer.capabilities.getMaxAnisotropy ? renderer.capabilities.getMaxAnisotropy() : 8);
+
+  const [
+    earthCloudRes,
+    dayRes,
+    nightRes,
+    specRes,
+    bumpRes,
+    normalRes,
+    nebDarkRes,
+    nebLightRes,
+    cloudsFbRes,
+  ] = await Promise.all([
+    loadTextureSafe(THREE, loader, params.get('cloudsLiveUrl') || '/live/latest-clouds-equirect.png', { srgb: false, wrapRepeatX: true, maxAnisotropy: maxAniso }),
+    loadTextureSafe(THREE, loader, params.get('dayUrl') || '/textures/earth-day.jpg', { srgb: true, wrapRepeatX: true, maxAnisotropy: maxAniso }),
+    loadTextureSafe(THREE, loader, params.get('nightUrl') || '/textures/earth-night.jpg', { srgb: true, wrapRepeatX: true, maxAnisotropy: maxAniso }),
+    loadTextureSafe(THREE, loader, params.get('specUrl') || '/textures/earth-specular.png', { srgb: false, wrapRepeatX: true, maxAnisotropy: maxAniso }),
+    loadTextureSafe(THREE, loader, params.get('bumpUrl') || '/textures/earth-bump.jpg', { srgb: false, wrapRepeatX: true, maxAnisotropy: maxAniso }),
+    loadTextureSafe(THREE, loader, params.get('normalUrl') || '/textures/earth-normal.jpg', { srgb: false, wrapRepeatX: true, maxAnisotropy: maxAniso }),
+    loadTextureSafe(THREE, loader, params.get('nebDarkUrl') || '/textures/nebula-dark.jpg', { srgb: true, maxAnisotropy: maxAniso }),
+    loadTextureSafe(THREE, loader, params.get('nebLightUrl') || '/textures/nebula-light.jpg', { srgb: true, maxAnisotropy: maxAniso }),
+    loadTextureSafe(THREE, loader, params.get('cloudsUrl') || '/textures/earth-clouds-fallback.png', { srgb: false, wrapRepeatX: true, maxAnisotropy: maxAniso }),
+  ]);
+
+  if (!dayRes.ok) throw new Error('Day Earth texture failed to load');
+  if (!nightRes.ok) throw new Error('Night Earth texture failed to load');
+
+  const dummyBlack = makeDummyTexture(THREE, 0, 0, 0, 255);
+  const dummyNormal = makeDummyTexture(THREE, 128, 128, 255, 255);
+  const dummyDarkBg = makeDummyTexture(THREE, 10, 15, 28, 255);
+  const dummyLightBg = makeDummyTexture(THREE, 212, 232, 248, 255);
+
+  const nebDarkTex = nebDarkRes.ok ? nebDarkRes.tex : dummyDarkBg;
+  const nebLightTex = nebLightRes.ok ? nebLightRes.tex : dummyLightBg;
+  const nebDarkImg = nebDarkTex.image || { width: 1600, height: 900 };
+  const nebLightImg = nebLightTex.image || { width: 1600, height: 900 };
+
+  // Stationary crisp orbital camera (zero full-frame subpixel shift -> zero WebP macroblocks & zero loop seam!)
+  const FOV_DEG = 30.0;
+  const tanHalfFov = Math.tan(((FOV_DEG * 0.5) * Math.PI) / 180);
+  const offsetPxY = Math.round((0.5 - GLOBE_Y_RATIO) * VIEW_H);
+
+  const earthCamera = new THREE.PerspectiveCamera(FOV_DEG, VIEW_W / VIEW_H, 0.1, 100.0);
+  earthCamera.position.copy(latLonToVec3(THREE, VIEW_LAT, VIEW_LON, CAM_DIST));
+  earthCamera.up.set(0, 1, 0);
+  earthCamera.lookAt(0, 0, 0);
+  earthCamera.setViewOffset(VIEW_W, VIEW_H, 0, offsetPxY, VIEW_W, VIEW_H);
+  earthCamera.updateMatrixWorld(true);
+
+  const sinAlpha = 1.0 / CAM_DIST;
+  const tanAlpha = sinAlpha / Math.sqrt(Math.max(1e-6, 1.0 - sinAlpha * sinAlpha));
+  const earthRadiusY = (tanAlpha / tanHalfFov) * 0.5;
+
+  const sunDir = latLonToVec3(THREE, SUBSOLAR_LAT, SUBSOLAR_LON, 1.0).normalize();
+  const sunCamDir = sunDir.clone().transformDirection(earthCamera.matrixWorldInverse).normalize();
+
+  // Compute canonical world-space directional peak for asymmetric limb refraction
+  // (Tracks exact sunward limb in day/sunset/noon; at deep midnight eclipse, aligns with upper-sunward golden corona!)
+  const camUpWorld = new THREE.Vector3(0, 1, 0).transformDirection(earthCamera.matrixWorld).normalize();
+  const camRightWorld = new THREE.Vector3(1, 0, 0).transformDirection(earthCamera.matrixWorld).normalize();
+  const sunXyLen = Math.hypot(sunCamDir.x, sunCamDir.y);
+  const sunLimb2D = sunXyLen > 0.02
+    ? new THREE.Vector2(sunCamDir.x / sunXyLen, sunCamDir.y / sunXyLen)
+    : new THREE.Vector2(0, 1);
+  const deepBehind = Math.max(0, Math.min(1, (-sunCamDir.z - 0.25) / 0.57));
+  const eclipseTarget2D = new THREE.Vector2(sunLimb2D.x * 0.32 - 0.08, sunLimb2D.y * 0.32 + 0.98).normalize();
+  const peak2D = new THREE.Vector2(
+    sunLimb2D.x * (1 - deepBehind * 0.80) + eclipseTarget2D.x * (deepBehind * 0.80),
+    sunLimb2D.y * (1 - deepBehind * 0.80) + eclipseTarget2D.y * (deepBehind * 0.80)
+  ).normalize();
+  const refractPeakDir = new THREE.Vector3()
+    .addScaledVector(camRightWorld, peak2D.x)
+    .addScaledVector(camUpWorld, peak2D.y)
+    .normalize();
+
+  // ---------------- Scene 1: Backdrop ----------------
+  const bgScene = new THREE.Scene();
+  const bgCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const bgMaterial = new THREE.ShaderMaterial({
+    vertexShader: BG_VERT,
+    fragmentShader: BG_FRAG,
+    depthTest: false,
+    depthWrite: false,
+    uniforms: {
+      tNebulaDark: { value: nebDarkTex },
+      tNebulaLight: { value: nebLightTex },
+      uNebulaDarkSize: { value: new THREE.Vector2(nebDarkImg.width || 1600, nebDarkImg.height || 900) },
+      uNebulaLightSize: { value: new THREE.Vector2(nebLightImg.width || 1600, nebLightImg.height || 900) },
+      uResolution: { value: new THREE.Vector2(VIEW_W, VIEW_H) },
+      uEarthCenterUv: { value: new THREE.Vector2(0.5, 1.0 - GLOBE_Y_RATIO) },
+      uEarthRadiusY: { value: earthRadiusY },
+      uSunCamDir: { value: sunCamDir },
+      uPhase: { value: 0.0 },
+      uMode: { value: 0.0 },
+    },
+  });
+  bgScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), bgMaterial));
+
+  // ---------------- Scene 2: Multi-Shell Volumetric 3D Earth ----------------
+  const earthScene = new THREE.Scene();
+
+  // Shell 1: Hero Earth Surface (r = 1.000)
+  const earthMaterial = new THREE.ShaderMaterial({
+    vertexShader: EARTH_VERT,
+    fragmentShader: EARTH_FRAG,
+    uniforms: {
+      tDay: { value: dayRes.tex },
+      tNight: { value: nightRes.tex },
+      tSpec: { value: specRes.ok ? specRes.tex : dummyBlack },
+      tBump: { value: bumpRes.ok ? bumpRes.tex : dummyBlack },
+      tNormal: { value: normalRes.ok ? normalRes.tex : dummyNormal },
+      tCloudsLive: { value: earthCloudRes.ok ? earthCloudRes.tex : dummyBlack },
+      tCloudsFallback: { value: cloudsFbRes.ok ? cloudsFbRes.tex : dummyBlack },
+      uHasSpec: { value: specRes.ok ? 1.0 : 0.0 },
+      uHasBump: { value: bumpRes.ok ? 1.0 : 0.0 },
+      uHasNormal: { value: normalRes.ok ? 1.0 : 0.0 },
+      uHasCloudsLive: { value: earthCloudRes.ok ? 1.0 : 0.0 },
+      uHasFallbackClouds: { value: cloudsFbRes.ok ? 1.0 : 0.0 },
+      uSunDir: { value: sunDir },
+      uRefractPeakDir: { value: refractPeakDir },
+      uPhase: { value: 0.0 },
+      uMode: { value: 0.0 },
+    },
+  });
+  const earthMesh = new THREE.Mesh(new THREE.SphereGeometry(1.0, 256, 160), earthMaterial);
+  earthMesh.renderOrder = 1;
+  earthScene.add(earthMesh);
+
+  // Shell 2: Elevated Live Himawari-9 Weather Cloud Sphere (r = 1.0085)
+  const cloudMaterial = new THREE.ShaderMaterial({
+    vertexShader: CLOUD_VERT,
+    fragmentShader: CLOUD_FRAG,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    blending: THREE.NormalBlending,
+    uniforms: {
+      tCloudsLive: { value: earthCloudRes.ok ? earthCloudRes.tex : dummyBlack },
+      tCloudsFallback: { value: cloudsFbRes.ok ? cloudsFbRes.tex : dummyBlack },
+      tNight: { value: nightRes.tex },
+      uHasCloudsLive: { value: earthCloudRes.ok ? 1.0 : 0.0 },
+      uHasFallbackClouds: { value: cloudsFbRes.ok ? 1.0 : 0.0 },
+      uSunDir: { value: sunDir },
+      uRefractPeakDir: { value: refractPeakDir },
+      uPhase: { value: 0.0 },
+      uMode: { value: 0.0 },
+    },
+  });
+  const cloudMesh = new THREE.Mesh(new THREE.SphereGeometry(1.0085, 256, 160), cloudMaterial);
+  cloudMesh.renderOrder = 2;
+  earthScene.add(cloudMesh);
+
+  // Shell 3: Elevated Upper Volumetric Mist & High-Cirrus Veil Sphere (r = 1.019)
+  const mistMaterial = new THREE.ShaderMaterial({
+    vertexShader: MIST_VERT,
+    fragmentShader: MIST_FRAG,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    blending: THREE.NormalBlending,
+    uniforms: {
+      tCloudsLive: { value: earthCloudRes.ok ? earthCloudRes.tex : dummyBlack },
+      uHasCloudsLive: { value: earthCloudRes.ok ? 1.0 : 0.0 },
+      uSunDir: { value: sunDir },
+      uRefractPeakDir: { value: refractPeakDir },
+      uPhase: { value: 0.0 },
+      uMode: { value: 0.0 },
+    },
+  });
+  const mistMesh = new THREE.Mesh(new THREE.SphereGeometry(1.019, 160, 112), mistMaterial);
+  mistMesh.renderOrder = 3;
+  earthScene.add(mistMesh);
+
+  // Shell 4: Physical Outer Asymmetric Rayleigh + Mie Volumetric Scattering & Chromatic Refraction Shell (r = 1.165)
+  const HALO_RADIUS = 1.165;
+  const haloMaterial = new THREE.ShaderMaterial({
+    vertexShader: HALO_VERT,
+    fragmentShader: HALO_FRAG,
+    side: THREE.BackSide,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uSunDir: { value: sunDir },
+      uRefractPeakDir: { value: refractPeakDir },
+      uPhase: { value: 0.0 },
+      uMode: { value: 0.0 },
+      uHaloRadius: { value: HALO_RADIUS },
+    },
+  });
+  const haloMesh = new THREE.Mesh(new THREE.SphereGeometry(HALO_RADIUS, 160, 112), haloMaterial);
+  haloMesh.renderOrder = 4;
+  earthScene.add(haloMesh);
+
+  function renderFrame(modeStr, frameIdx = 0, totalFrames = 1) {
+    const modeVal = modeStr === 'light' ? 1.0 : 0.0;
+    // Always anchored to t = 0 (real-time exact solar angle & live Himawari-9 clouds, ZERO fake oscillation!)
+    const phase = 0.0;
+
+    bgMaterial.uniforms.uMode.value = modeVal;
+    bgMaterial.uniforms.uPhase.value = phase;
+
+    earthMaterial.uniforms.uMode.value = modeVal;
+    earthMaterial.uniforms.uPhase.value = phase;
+
+    cloudMaterial.uniforms.uMode.value = modeVal;
+    cloudMaterial.uniforms.uPhase.value = phase;
+
+    mistMaterial.uniforms.uMode.value = modeVal;
+    mistMaterial.uniforms.uPhase.value = phase;
+
+    haloMaterial.uniforms.uMode.value = modeVal;
+    haloMaterial.uniforms.uPhase.value = phase;
+
+    renderer.clear(true, true, true);
+    renderer.render(bgScene, bgCamera);
+    renderer.clearDepth();
+    renderer.render(earthScene, earthCamera);
+
+    return {
+      ok: true,
+      mode: modeStr,
+      frameIdx,
+      totalFrames,
+      phase,
+      earthDiameterPx: Math.round(earthRadiusY * 2 * VIEW_H),
+      hasSpec: specRes.ok,
+      hasBump: bumpRes.ok,
+      hasNormal: normalRes.ok,
+      hasCloudsLive: earthCloudRes.ok,
+      hasNebDark: nebDarkRes.ok,
+      hasNebLight: nebLightRes.ok,
+    };
+  }
+
+  window.__RENDER_FRAME__ = async (modeStr, frameIdx = 0, totalFrames = 1) => {
+    const res = renderFrame(modeStr, frameIdx, totalFrames);
+    await new Promise((r) => requestAnimationFrame(r));
+    return res;
+  };
+
+  // Initial warm-up render (single real-time frame)
+  const warm = renderFrame(params.get('mode') || 'dark', 0, 1);
+  return warm;
+}
+
+window.__EARTH_READY_PROMISE__ = init().catch((err) => {
+  window.__RENDER_ERROR__ = err?.stack || String(err);
+  throw err;
+});
+</script>
+</body>
+</html>

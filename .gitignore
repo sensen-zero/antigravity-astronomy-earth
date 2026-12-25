@@ -1,0 +1,24 @@
+# Dependencies & build caches
+node_modules/
+.cache/
+dist/
+
+# Runtime plugin data & logs (downloaded/generated locally)
+plugin_data/
+*.log
+*.log.old
+last-sync.json
+latest-meta.json
+
+# Temporary files
+*.tmp
+*.tmp.*
+.tmp/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+.vscode/
+.idea/

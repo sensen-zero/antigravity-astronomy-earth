@@ -1,0 +1,57 @@
+{
+  "id": "astronomy-earth-light",
+  "label": "Astronomy Earth",
+  "mode": "light",
+  "seeds": {
+    "background": "#F4F8FD",
+    "foreground": "#0F1E36",
+    "primary": "#0272B5",
+    "primaryForeground": "#FFFFFF",
+    "codeForeground": "#03669E",
+    "sidebar": "#E9F1FA",
+    "sidebarStrong": "#DDEAF7",
+    "card": "#FFFFFF",
+    "cardStrong": "#FFFFFF",
+    "homeGlow": "#0EA5E926",
+    "border": "#0F1E361A",
+    "borderStrong": "#0F1E3636",
+    "cardBorder": "#0272B524",
+    "cardBorderStrong": "#0272B542",
+    "link": "#03669E",
+    "success": "#0E756B",
+    "warning": "#B35409",
+    "error": "#BE123C"
+  },
+  "syntax": {
+    "comment": "#566B87",
+    "punctuation": "#475A75",
+    "property": "#03669E",
+    "deleted": "#BE123C",
+    "inserted": "#0E756B",
+    "tag": "#0272B5",
+    "constant": "#B35409",
+    "number": "#C04A0B",
+    "string": "#0D775C",
+    "attrName": "#1D4ED8",
+    "builtin": "#0C728C",
+    "operator": "#334155",
+    "variable": "#0F1E36",
+    "attrValue": "#9A3B0E",
+    "keyword": "#4B43D6",
+    "function": "#0272B5",
+    "className": "#A84D08",
+    "regex": "#9A3B0E"
+  },
+  "wallpapers": {
+    "home": {
+      "src": "assets/earth-home-light.webp",
+      "rendering": "auto",
+      "opacity": 1
+    },
+    "chat": {
+      "src": "assets/chat-light.svg",
+      "rendering": "auto",
+      "opacity": 0.9
+    }
+  }
+}

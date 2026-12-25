@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <!-- Airy high-altitude sunlit stratosphere base -->
+    <linearGradient id="skyBase" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#DFEEFC"/>
+      <stop offset="46%" stop-color="#F2F7FD"/>
+      <stop offset="100%" stop-color="#E5F1FC"/>
+    </linearGradient>
+
+    <!-- Warm sunlit gold dust haze (upper-left & lower-right, echoing Astronomy warmth) -->
+    <radialGradient id="sunDustUL" cx="14%" cy="15%" r="44%">
+      <stop offset="0%" stop-color="#FCD68A" stop-opacity="0.46"/>
+      <stop offset="42%" stop-color="#F7C778" stop-opacity="0.22"/>
+      <stop offset="76%" stop-color="#FDE8BE" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#F2F7FD" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="sunDustLR" cx="88%" cy="82%" r="42%">
+      <stop offset="0%" stop-color="#FCD992" stop-opacity="0.38"/>
+      <stop offset="46%" stop-color="#F5CC88" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#F2F7FD" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Luminous pale-cerulean orbital atmosphere wash -->
+    <radialGradient id="ceruleanWashUR" cx="84%" cy="14%" r="50%">
+      <stop offset="0%" stop-color="#60C5F8" stop-opacity="0.32"/>
+      <stop offset="44%" stop-color="#9ADBF9" stop-opacity="0.18"/>
+      <stop offset="78%" stop-color="#D2EEFD" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#F2F7FD" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="ceruleanHorizon" cx="50%" cy="106%" r="56%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="36%" stop-color="#93DAFB" stop-opacity="0.18"/>
+      <stop offset="72%" stop-color="#D4EEFC" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#F2F7FD" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Clean sunlit central reading clarity veil -->
+    <radialGradient id="clearCenter" cx="50%" cy="49%" r="48%">
+      <stop offset="0%" stop-color="#F8FBFF" stop-opacity="0.62"/>
+      <stop offset="68%" stop-color="#F4F8FD" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#F4F8FD" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="lightOrbit" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284C7" stop-opacity="0"/>
+      <stop offset="26%" stop-color="#0284C7" stop-opacity="0.24"/>
+      <stop offset="54%" stop-color="#D97706" stop-opacity="0.18"/>
+      <stop offset="80%" stop-color="#0284C7" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0"/>
+    </linearGradient>
+
+    <filter id="cirrusBlur" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="28"/>
+    </filter>
+    <filter id="cirrusFine" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+  </defs>
+
+  <style>
+    @keyframes driftCerulean {
+      0%, 100% { transform: translate(0px, 0px) scale(1); opacity: 0.88; }
+      50% { transform: translate(-22px, 12px) scale(1.03); opacity: 1; }
+    }
+    @keyframes driftSunDust {
+      0%, 100% { transform: translate(0px, 0px) scale(1); opacity: 0.84; }
+      50% { transform: translate(20px, -12px) scale(1.035); opacity: 1; }
+    }
+    @keyframes wispFloatA {
+      0%, 100% { transform: translateX(0px); opacity: 0.78; }
+      50% { transform: translateX(26px); opacity: 0.98; }
+    }
+    @keyframes wispFloatB {
+      0%, 100% { transform: translateX(0px); opacity: 0.74; }
+      50% { transform: translateX(-24px); opacity: 0.96; }
+    }
+    @keyframes horizonBreathe {
+      0%, 100% { opacity: 0.78; }
+      50% { opacity: 1; }
+    }
+
+    .sky-cerulean { animation: driftCerulean 48s ease-in-out infinite; transform-origin: 84% 16%; }
+    .sky-sundust { animation: driftSunDust 56s ease-in-out infinite; transform-origin: 18% 20%; }
+    .wisp-a { animation: wispFloatA 44s ease-in-out infinite; }
+    .wisp-b { animation: wispFloatB 52s ease-in-out infinite; }
+    .horizon-glow { animation: horizonBreathe 42s ease-in-out infinite; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .sky-cerulean, .sky-sundust, .wisp-a, .wisp-b, .horizon-glow {
+        animation: none;
+      }
+    }
+  </style>
+
+  <!-- Base stratosphere sky -->
+  <rect width="1600" height="1000" fill="url(#skyBase)"/>
+
+  <!-- Atmospheric washes -->
+  <g class="sky-cerulean">
+    <rect width="1600" height="1000" fill="url(#ceruleanWashUR)"/>
+  </g>
+  <g class="sky-sundust">
+    <rect width="1600" height="1000" fill="url(#sunDustUL)"/>
+    <rect width="1600" height="1000" fill="url(#sunDustLR)"/>
+  </g>
+
+  <!-- Sculpted high-altitude pale-cerulean & sunlit cirrus cloud wisps -->
+  <g class="wisp-a">
+    <path d="M-80 115 C155 55, 415 88, 665 162 C465 208, 215 215, -65 188 Z" fill="#FFFFFF" opacity="0.72" filter="url(#cirrusBlur)"/>
+    <path d="M965 72 C1185 38, 1415 68, 1665 150 C1455 210, 1205 205, 950 162 Z" fill="#9EDCFB" opacity="0.4" filter="url(#cirrusBlur)"/>
+    <path d="M1060 118 C1240 94, 1425 112, 1620 162 C1450 190, 1255 185, 1050 156 Z" fill="#FFFFFF" opacity="0.62" filter="url(#cirrusFine)"/>
+  </g>
+  <g class="wisp-b">
+    <path d="M-65 785 C205 730, 465 765, 715 842 C485 896, 205 906, -65 862 Z" fill="#A6DFFA" opacity="0.38" filter="url(#cirrusBlur)"/>
+    <path d="M20 822 C225 788, 435 812, 625 862 C445 890, 220 890, 10 860 Z" fill="#FFFFFF" opacity="0.62" filter="url(#cirrusFine)"/>
+    <path d="M915 780 C1165 725, 1425 752, 1675 832 C1445 904, 1175 904, 895 858 Z" fill="#FFFFFF" opacity="0.66" filter="url(#cirrusBlur)"/>
+  </g>
+
+  <!-- Lower orbital atmospheric glow -->
+  <rect class="horizon-glow" width="1600" height="1000" fill="url(#ceruleanHorizon)"/>
+
+  <!-- Clean central reading clarity veil -->
+  <ellipse cx="800" cy="495" rx="530" ry="360" fill="url(#clearCenter)"/>
+
+  <!-- Whisper-thin orbital arcs -->
+  <g class="horizon-glow" fill="none" stroke="url(#lightOrbit)">
+    <ellipse cx="800" cy="1235" rx="1160" ry="390" stroke-width="1.25"/>
+    <ellipse cx="800" cy="1268" rx="1290" ry="440" stroke-width="0.9" stroke-dasharray="9 15" opacity="0.65"/>
+  </g>
+</svg>
